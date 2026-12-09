@@ -56,7 +56,6 @@ var (
 const (
 	cardFooter      = 2
 	minCardHeight   = 15
-	wideLayout      = 96
 	resultsLimit    = 20
 	tonightFootnote = "dates shown in your local time"
 )
@@ -94,6 +93,23 @@ func emptyState(title, hint string) string {
 	)
 }
 
+const (
+	paperWide         = 110
+	paperDividerWidth = 3 // one cell of space on each side of the rule
+)
+
+func paperWidths(width int) (left, right int) {
+	left = (width - paperDividerWidth) * 56 / 100
+	return left, width - paperDividerWidth - left
+}
+
+func paperPanes(left, right string, leftWidth int) string {
+	left = lipgloss.NewStyle().Width(leftWidth).MaxWidth(leftWidth).Render(left)
+	height := max(lipgloss.Height(left), lipgloss.Height(right))
+	divider := strings.TrimSuffix(strings.Repeat(" │ \n", height), "\n")
+	return lipgloss.JoinHorizontal(lipgloss.Top, left, styleRule.Render(divider), right)
+}
+
 // ---------------------------------------------------------------- next
 
 func (m Model) nextView(width int) string {
@@ -102,101 +118,110 @@ func (m Model) nextView(width int) string {
 		return emptyState("No upcoming events", "Run: go run ./cmd/ufc-sync")
 	}
 	cursor := clampCursor(m.cursor, len(e.Card))
-
-	if width < wideLayout {
-		up := upcomingPanel(e, width, 0, true)
-		fightsH := 0
-		if m.height >= minCardHeight {
-			fightsH = max(8, m.bodyHeight(width)-lipgloss.Height(up)-1)
-		}
-		return lipgloss.JoinVertical(lipgloss.Left, up, "", fightCardPanel(e, width, fightsH, cursor))
+	if width >= paperWide {
+		left, right := paperWidths(width)
+		fight, has := dataset.MainEvent(e)
+		detail := nextHeadline(e, fight, has, right)
+		return paperPanes(m.fightList(e, left, cursor, nil), strings.Join(detail, "\n"), left)
 	}
-
-	const gap = 2
-	leftW := (width - gap) / 2
-	rightW := width - leftW - gap
-	panelH := max(16, m.bodyHeight(width))
-
-	return lipgloss.JoinHorizontal(
-		lipgloss.Top,
-		upcomingPanel(e, leftW, panelH, false),
-		strings.Repeat(" ", gap),
-		fightCardPanel(e, rightW, panelH, cursor),
-	)
+	fight, has := dataset.MainEvent(e)
+	return m.fightList(e, width, cursor, nextHeadline(e, fight, has, width))
 }
 
-func upcomingPanel(e model.Event, width, height int, compact bool) string {
-	iw := max(1, width-6)
-	days := daysUntil(e.Date)
-
-	var content []string
-	if compact {
-		content = []string{
-			headerLine("NEXT EVENT", countdown(days), iw),
-			styleTitle.Render(truncate(e.Name, iw)),
-			styleValue.Render(truncate(dateLong(e.Date), iw)),
-			styleMuted.Render(truncate(e.Location, iw)),
-		}
-	} else {
-		content = []string{
-			headerLine("NEXT EVENT", "", iw),
-			"",
-			styleTitle.Render(truncate(e.Name, iw)),
-			styleAccent.Render(countdown(days)),
-			"",
-			field("date", truncate(dateLong(e.Date), max(1, iw-12))),
-			field("location", truncate(e.Location, max(1, iw-12))),
-		}
-		if main, ok := dataset.MainEvent(e); ok {
-			box := mainEventBox(main.Fighters, main.WeightClass)
-			content = append(content, "", lipgloss.NewStyle().MaxWidth(iw).Render(box))
-		}
-		content = append(content, "", styleMuted.Render(announceLine(len(e.Card))))
+func nextHeadline(e model.Event, fight model.Fight, hasFight bool, width int) []string {
+	lines := []string{
+		headerLine("NEXT EVENT", countdown(daysUntil(e.Date)), width),
+		styleTitle.Render(truncate(e.Name, width)),
 	}
-
-	return panelStyleH(width, height, false).Render(lipgloss.JoinVertical(lipgloss.Left, content...))
+	if hasFight {
+		lines = append(lines, fightHeadline(fight, width)...)
+	}
+	return append(lines, styleMuted.Render(truncate(eventMeta(e), width)))
 }
 
-func fightCardPanel(e model.Event, width, height, cursor int) string {
-	iw := max(1, width-6)
-	heading := headerLine("FIGHT CARD", fmt.Sprintf("%d fights", len(e.Card)), iw)
-
-	if len(e.Card) == 0 {
-		content := []string{heading, "", styleMuted.Render("Fight card not announced")}
-		return panelStyleH(width, height, false).Render(lipgloss.JoinVertical(lipgloss.Left, content...))
+// fightHeadline keeps the two names readable on the same terminal row, with
+// the rest of the card flowing below the typographic face-off.
+func fightHeadline(f model.Fight, width int) []string {
+	label := ""
+	if f.IsMainEvent {
+		label = styleStar.Render("☆ ") + styleMainEventLabel.Render("MAIN EVENT")
 	}
+	left, right := fighterNames(f.Fighters)
+	width = min(width, 112)
+	budget := (width - 6) / 2
+	rightName := truncate(right, budget)
+	names := styleMainEventName.Render(pad(truncate(left, budget), budget)) +
+		styleMainEventVS.Render("  vs  ") +
+		repeat(" ", budget-lipgloss.Width(rightName)) + styleMainEventName.Render(rightName)
+	if right == "" {
+		names = styleMainEventName.Render(truncate(left, width))
+	}
+	lines := []string{rule(width)}
+	if label != "" {
+		lines = append(lines, label)
+	}
+	lines = append(lines, names)
+	if f.WeightClass != "" {
+		lines = append(lines, styleMuted.Render(truncate(f.WeightClass, width)))
+	}
+	return append(lines, rule(width))
+}
 
+func (m Model) fightList(e model.Event, width, cursor int, lines []string) string {
 	total := len(e.Card)
-	start, end := 0, total
-	if height > 4 {
-		slots := height - 4 - 2 // heading + blank line
-		if slots > 0 && total > slots {
-			visible := max(1, slots-2) // blank line + scroll hint
-			start, end = window(total, visible, cursor)
-		}
+	lines = append(lines, headerLine("FIGHT CARD", announce(total), width))
+	if total == 0 {
+		return strings.Join(append(lines, styleMuted.Render("Fight card not announced")), "\n")
 	}
-
-	nameW, weightW := cardColumns(e, iw)
-	if iw < 64 {
-		weightW = 0
-		nameW = max(6, (iw-14)/2)
+	if m.height >= minCardHeight && len(lines)+3 > m.bodyHeight(width) {
+		// Preserve the list, the highlighted row, and its position on short terminals.
+		lines = []string{lines[0], lines[len(lines)-1]}
 	}
-
-	content := []string{heading, ""}
+	nameW, weightW := cardColumns(e, width)
+	start, end := window(total, m.listRows(width, len(lines)), cursor)
 	for i := start; i < end; i++ {
-		content = append(content, fightRow(e.Card[i], i, i == cursor, nameW, weightW, iw))
+		lines = append(lines, fightRow(e.Card[i], i, i == cursor, nameW, weightW, width))
 	}
-	if end-start < total {
-		hint := fmt.Sprintf("Showing %d-%d of %d", start+1, end, total)
-		content = append(content, "", styleMuted.Render(hint))
-	}
-
-	return panelStyleH(width, height, false).Render(lipgloss.JoinVertical(lipgloss.Left, content...))
+	return strings.Join(append(lines, "", cursorLine(cursor, total, start, end)), "\n")
 }
 
 // ---------------------------------------------------------------- tonight
 
 func (m Model) tonightView(width int) string {
+	if width >= paperWide {
+		left, right := paperWidths(width)
+		if e, ok := dataset.Tonight(m.dataset); ok && len(e.Card) > 0 {
+			lines := []string{sectionHeader("FIGHT CARD", announce(len(e.Card)), right)}
+			nameW, weightW := cardColumns(e, right)
+			room := max(1, m.bodyHeight(width)-2)
+			shown := min(len(e.Card), room)
+			if shown < len(e.Card) && room > 1 {
+				shown--
+			}
+			for i := 0; i < shown; i++ {
+				lines = append(lines, fightRow(e.Card[i], i, false, nameW, weightW, right))
+			}
+			if shown < len(e.Card) && room > 1 {
+				lines = append(lines, styleMuted.Render(fmt.Sprintf("+ %d more fights", len(e.Card)-shown)))
+			}
+			return paperPanes(m.tonightSummary(left), strings.Join(lines, "\n"), left)
+		}
+		if _, ok := dataset.Tonight(m.dataset); !ok {
+			events := dataset.Upcoming(m.dataset)
+			if len(events) > 0 {
+				lines := []string{sectionHeader("UPCOMING EVENTS", "", right)}
+				for _, e := range events[:min(len(events), max(1, m.bodyHeight(width)-2))] {
+					date := pad(dateShort(e.Date), resultDateW)
+					lines = append(lines, styleMuted.Render(date)+"  "+styleValue.Render(truncate(e.Name, right-resultDateW-2)))
+				}
+				return paperPanes(m.tonightSummary(left), strings.Join(lines, "\n"), left)
+			}
+		}
+	}
+	return m.tonightSummary(width)
+}
+
+func (m Model) tonightSummary(width int) string {
 	lines := []string{
 		sectionHeader("TONIGHT", "LOCAL TIME", width),
 		"",
@@ -210,8 +235,7 @@ func (m Model) tonightView(width int) string {
 			styleMuted.Render(truncate(e.Location, width)),
 		)
 		if main, has := dataset.MainEvent(e); has {
-			box := mainEventBox(main.Fighters, main.WeightClass)
-			lines = append(lines, "", lipgloss.NewStyle().MaxWidth(width).Render(box))
+			lines = append(lines, fightHeadline(main, width)...)
 		}
 	} else {
 		lines = append(lines, styleTitle.Render("No fights tonight"), "")
@@ -222,6 +246,12 @@ func (m Model) tonightView(width int) string {
 				field("next", truncate(next.Name, max(1, width-12))),
 				field("when", truncate(fmt.Sprintf("%s  (in %s)", dateShort(next.Date), pluralDays(daysUntil(next.Date))), max(1, width-12))),
 			)
+			if next.Location != "" {
+				lines = append(lines, styleMuted.Render(truncate(next.Location, width)))
+			}
+			if main, has := dataset.MainEvent(next); has {
+				lines = append(lines, fightHeadline(main, width)...)
+			}
 		}
 	}
 
@@ -262,11 +292,18 @@ func (m Model) calendarView(width int) string {
 
 	start, end := 0, len(lines)
 	if m.height >= minCardHeight {
-		start, end = window(len(lines), m.listRows(width, calendarHeader), cursorLine)
+		metaRows := 0
+		if up[cursor].Location != "" {
+			metaRows = 1
+		}
+		start, end = window(len(lines), m.listRows(width, calendarHeader+metaRows), cursorLine)
 	}
 
 	out := []string{sectionHeader("CALENDAR", "UPCOMING EVENTS", width), ""}
 	out = append(out, lines[start:end]...)
+	if up[cursor].Location != "" {
+		out = append(out, styleMuted.Render(truncate(up[cursor].Location, width)))
+	}
 	out = append(out, "", positionLine("evento", cursor, len(up), 0, len(up), len(up)))
 
 	return lipgloss.NewStyle().Width(width).Render(lipgloss.JoinVertical(lipgloss.Left, out...))
@@ -276,7 +313,6 @@ func calendarRow(e model.Event, selected bool, width int) string {
 	const (
 		prefixW = 2 + 6 + 2
 		countW  = 13
-		locW    = 24
 	)
 
 	count := "No card"
@@ -284,12 +320,7 @@ func calendarRow(e model.Event, selected bool, width int) string {
 		count = announce(n)
 	}
 
-	showLoc := width >= 84
-	nameW := width - prefixW - countW - 2
-	if showLoc {
-		nameW -= locW + 2
-	}
-	nameW = max(8, nameW)
+	nameW := max(8, width-prefixW-countW-2)
 
 	nameStyle := styleValue
 	if selected {
@@ -299,9 +330,6 @@ func calendarRow(e model.Event, selected bool, width int) string {
 	line := cursorMarker(selected) +
 		cell(styleLabel, dayShort(e.Date), selected) + spaces(2, selected) +
 		cell(nameStyle, pad(truncate(e.Name, nameW), nameW), selected) + spaces(2, selected)
-	if showLoc {
-		line += cell(styleMuted, pad(truncate(e.Location, locW), locW), selected) + spaces(2, selected)
-	}
 	line += cell(styleDim, repeat(" ", max(0, countW-lipgloss.Width(count)))+count, selected)
 
 	return fillRow(line, width, selected)
@@ -315,8 +343,6 @@ func announce(n int) string {
 }
 
 // -------------------------------------------------------------- fight card
-
-const cardHeader = 4
 
 func window(total, slots, cursor int) (int, int) {
 	if total <= 0 || slots <= 0 {
@@ -444,30 +470,22 @@ func (m Model) cardView(width int) string {
 	}
 
 	cursor := clampCursor(m.cursor, len(e.Card))
-	nameW, weightW := cardColumns(e, width)
-
-	lines := []string{
-		sectionHeader("FIGHT CARD", fmt.Sprintf("%d fights - %s", len(e.Card), e.Name), width),
-		styleMuted.Render(truncate(eventMeta(e), width)),
-		"",
+	if width >= paperWide {
+		left, right := paperWidths(width)
+		return paperPanes(m.fightList(e, left, cursor, nil), strings.Join(cardHeadline(e, cursor, right), "\n"), left)
 	}
+	return m.fightList(e, width, cursor, cardHeadline(e, cursor, width))
+}
 
-	start, end := window(len(e.Card), m.listRows(width, cardHeader), cursor)
-	for i := start; i < end; i++ {
-		lines = append(lines, fightRow(e.Card[i], i, i == cursor, nameW, weightW, width))
-	}
-
-	lines = append(lines, "", cursorLine(cursor, len(e.Card), start, end))
-
-	return lipgloss.NewStyle().Width(width).Render(lipgloss.JoinVertical(lipgloss.Left, lines...))
+func cardHeadline(e model.Event, cursor, width int) []string {
+	lines := []string{styleTitle.Render(truncate(e.Name, width))}
+	lines = append(lines, fightHeadline(e.Card[cursor], width)...)
+	return append(lines, styleMuted.Render(truncate(eventMeta(e), width)))
 }
 
 // ------------------------------------------------------------- results
 
-const (
-	resultsHeader = 3
-	resultDateW   = 11
-)
+const resultDateW = 11
 
 func (m Model) resultsView(width int) string {
 	events := dataset.RecentResults(m.dataset, resultsLimit)
@@ -476,32 +494,36 @@ func (m Model) resultsView(width int) string {
 	}
 
 	cursor := clampCursor(m.cursor, len(events))
-
-	const gap = 3
-	wide := width >= 120
-	listW := width
-	if wide {
-		listW = (width - gap) * 58 / 100
+	selected := events[cursor]
+	if width >= paperWide {
+		left, right := paperWidths(width)
+		height := m.bodyHeight(width)
+		detail := resultHeadline(selected, right)
+		detail = append(detail, styleMuted.Render(truncate(eventMeta(selected), right)))
+		if room := height - len(detail); room > 0 {
+			detail = append(detail, resultCardLines(selected, right, room)...)
+		}
+		return paperPanes(resultArchive(events, cursor, left, height, nil), strings.Join(detail, "\n"), left)
 	}
+	return resultArchive(events, cursor, width, m.bodyHeight(width), resultHeadline(selected, width))
+}
 
-	lines := []string{
-		sectionHeader("RESULTS", "NEWEST FIRST", listW),
-		"",
+func resultHeadline(e model.Event, width int) []string {
+	lines := []string{styleTitle.Render(truncate(e.Name, width))}
+	if f, ok := dataset.MainEvent(e); ok {
+		lines = append(lines, fightResultLine(f, width))
 	}
+	return lines
+}
 
-	start, end := window(len(events), m.listRows(width, resultsHeader), cursor)
+func resultArchive(events []model.Event, cursor, width, height int, lines []string) string {
+	lines = append(lines, sectionHeader("RESULTS", "NEWEST FIRST", width))
+	// sectionHeader contributes two rows, and the footer needs two more.
+	start, end := window(len(events), max(1, height-len(lines)-3), cursor)
 	for i := start; i < end; i++ {
-		lines = append(lines, resultRow(events[i], i == cursor, listW))
+		lines = append(lines, resultRow(events[i], i == cursor, width))
 	}
-	lines = append(lines, "", resultCursorLine(cursor, len(events), start, end))
-
-	list := lipgloss.NewStyle().Width(listW).Render(lipgloss.JoinVertical(lipgloss.Left, lines...))
-	if !wide {
-		return list
-	}
-
-	detail := resultDetailPanel(events[cursor], width-listW-gap, max(12, m.bodyHeight(width)))
-	return lipgloss.JoinHorizontal(lipgloss.Top, list, strings.Repeat(" ", gap), detail)
+	return strings.Join(append(lines, "", resultCursorLine(cursor, len(events), start, end)), "\n")
 }
 
 func resultRow(e model.Event, selected bool, width int) string {
@@ -529,33 +551,33 @@ func resultRow(e model.Event, selected bool, width int) string {
 	return fillRow(line, width, selected)
 }
 
-func resultDetailPanel(e model.Event, width, height int) string {
-	iw := max(1, width-6)
-
-	content := []string{
-		headerLine("DETAILS", dateShort(e.Date), iw),
-		"",
-		styleTitle.Render(truncate(e.Name, iw)),
-		styleMuted.Render(truncate(e.Location, iw)),
-		"",
-	}
-
-	room := max(1, height-4-len(content))
-	shown := len(e.Card)
-	if shown > room {
-		shown = max(1, room-1)
-	}
-	for _, f := range e.Card[:shown] {
-		content = append(content, fightResultLine(f, iw))
-	}
-	if shown < len(e.Card) {
-		content = append(content, styleDim.Render(fmt.Sprintf("+ %d more fights", len(e.Card)-shown)))
-	}
+func resultCardLines(e model.Event, width, room int) []string {
 	if len(e.Card) == 0 {
-		content = append(content, styleMuted.Render("No card data available"))
+		return []string{styleMuted.Render("No card data available")}
 	}
-
-	return panelStyleH(width, height, false).Render(lipgloss.JoinVertical(lipgloss.Left, content...))
+	mainIndex := -1
+	for i, f := range e.Card {
+		if f.IsMainEvent {
+			mainIndex = i
+			break
+		}
+	}
+	total := len(e.Card)
+	if mainIndex >= 0 {
+		total-- // already visible in the headline above the archive
+	}
+	rows := make([]string, 0, min(total, room))
+	for i, f := range e.Card {
+		if i == mainIndex {
+			continue
+		}
+		if len(rows) == room-1 && total > room {
+			rows = append(rows, styleDim.Render(fmt.Sprintf("+ %d more fights", total-len(rows))))
+			break
+		}
+		rows = append(rows, fightResultLine(f, width))
+	}
+	return rows
 }
 
 func fightResultLine(f model.Fight, width int) string {
