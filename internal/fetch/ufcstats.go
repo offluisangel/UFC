@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	baseURL       = "http://ufcstats.com"
+	baseURL       = "https://www.ufcstats.com"
 	challengePath = "/__c"
 	upcomingPath  = "/statistics/events/upcoming"
 	completedPath = "/statistics/events/completed"
